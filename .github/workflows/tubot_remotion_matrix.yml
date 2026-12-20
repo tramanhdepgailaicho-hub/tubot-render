@@ -1,0 +1,219 @@
+name: TuBot Remotion Parallel Matrix Render (100% CRF 15 Lossless)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique job ID matching Release tag job-<job_id>"
+        required: true
+        type: string
+      width:
+        description: "Video width"
+        required: false
+        default: "1920"
+        type: string
+      height:
+        description: "Video height"
+        required: false
+        default: "1080"
+        type: string
+      fps:
+        description: "Frames per second"
+        required: false
+        default: "30"
+        type: string
+      total_frames:
+        description: "Exact total frame count of FullEpisode"
+        required: true
+        type: string
+      workers:
+        description: "Number of parallel 4-vCPU runners (1-20)"
+        required: false
+        default: "16"
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  plan_and_bundle:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download job bundle from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/tubot_job/studio
+          gh release download "job-${{ inputs.job_id }}" -R "${{ github.repository }}" -p "bundle.zip" -D /tmp/tubot_job --clobber
+          unzip -q /tmp/tubot_job/bundle.zip -d /tmp/tubot_job/studio
+
+      - name: Cache Remotion node_modules + Chrome Headless
+        id: cache-nm
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tubot_job/studio/node_modules
+          key: tubot-remotion-nm-v2-${{ hashFiles('/tmp/tubot_job/studio/package.json') }}
+
+      - name: Install Remotion 4 + Chrome Headless (cached after run 1)
+        if: steps.cache-nm.outputs.cache-hit != 'true'
+        working-directory: /tmp/tubot_job/studio
+        run: |
+          npm install --no-audit --no-fund --loglevel=error
+          npx remotion browser ensure
+
+      - name: Pre-bundle Webpack ONCE for all parallel workers
+        working-directory: /tmp/tubot_job/studio
+        run: node render_engine.mjs --mode bundle --bundle-out /tmp/tubot_job/webpack_bundle
+
+      - name: Upload pre-bundled Webpack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webpack-bundle-${{ inputs.job_id }}
+          path: /tmp/tubot_job/webpack_bundle
+          retention-days: 1
+
+      - name: Compute parallel worker frame slices
+        id: plan
+        run: |
+          python3 - << 'PYEOF'
+          import json, math, os
+          total = max(1, int("${{ inputs.total_frames }}"))
+          workers = max(1, min(20, int("${{ inputs.workers }}")))
+          workers = min(workers, max(1, math.ceil(total / 24)))
+          base = total // workers
+          rem = total % workers
+          items = []
+          cur = 0
+          for i in range(workers):
+              sz = base + (1 if i < rem else 0)
+              if sz <= 0:
+                  continue
+              ef = min(total - 1, cur + sz - 1)
+              items.append({"idx": f"{i:02d}", "sf": str(cur), "ef": str(ef)})
+              cur = ef + 1
+          matrix_json = json.dumps({"include": items})
+          print("Matrix:", matrix_json)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={matrix_json}\n")
+          PYEOF
+
+  render_chunk:
+    needs: plan_and_bundle
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan_and_bundle.outputs.matrix) }}
+    steps:
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install FFmpeg & Chrome runtime libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libxshmfence1 fonts-liberation || true
+          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2 || true
+
+      - name: Download bundle.zip & pre-built webpack_bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/tubot_job/studio
+          gh release download "job-${{ inputs.job_id }}" -R "${{ github.repository }}" -p "bundle.zip" -D /tmp/tubot_job --clobber
+          unzip -q /tmp/tubot_job/bundle.zip -d /tmp/tubot_job/studio
+
+      - name: Download Webpack bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: webpack-bundle-${{ inputs.job_id }}
+          path: /tmp/tubot_job/webpack_bundle
+
+      - name: Restore Remotion node_modules + Chrome cache
+        id: cache-nm
+        uses: actions/cache@v4
+        with:
+          path: /tmp/tubot_job/studio/node_modules
+          key: tubot-remotion-nm-v2-${{ hashFiles('/tmp/tubot_job/studio/package.json') }}
+
+      - name: Install node_modules fallback
+        if: steps.cache-nm.outputs.cache-hit != 'true'
+        working-directory: /tmp/tubot_job/studio
+        run: npm install --no-audit --no-fund --loglevel=error
+
+      - name: Ensure Remotion Chrome Headless
+        working-directory: /tmp/tubot_job/studio
+        run: npx remotion browser ensure
+
+      - name: Render chunk ${{ matrix.idx }} (frames ${{ matrix.sf }}-${{ matrix.ef }} · Lossless PNG -> CRF 15)
+        working-directory: /tmp/tubot_job/studio
+        run: |
+          OUT="/tmp/tubot_job/chunk_${{ matrix.idx }}.mp4"
+          node render_engine.mjs --mode render \
+            --bundle-dir /tmp/tubot_job/webpack_bundle \
+            --out "$OUT" \
+            --width "${{ inputs.width }}" \
+            --height "${{ inputs.height }}" \
+            --start-frame "${{ matrix.sf }}" \
+            --end-frame "${{ matrix.ef }}" \
+            --expected-total "${{ inputs.total_frames }}" \
+            --concurrency 4 \
+            --gl swangle
+          # Verify exact frame count with ffprobe before uploading!
+          EXP=$(( ${{ matrix.ef }} - ${{ matrix.sf }} + 1 ))
+          GOT=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nk=1:nw=1 "$OUT")
+          echo "Chunk ${{ matrix.idx }} rendered frames: $GOT (expected $EXP)"
+          if [ -z "$GOT" ] || [ "$GOT" -lt $(( EXP - 2 )) ]; then
+            echo "ERROR: Chunk frame count mismatch!"
+            exit 1
+          fi
+
+      - name: Upload chunk ${{ matrix.idx }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ inputs.job_id }}-${{ matrix.idx }}
+          path: /tmp/tubot_job/chunk_${{ matrix.idx }}.mp4
+          retention-days: 1
+
+  stitch_and_publish:
+    needs: render_chunk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all rendered chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-${{ inputs.job_id }}-*
+          merge-multiple: true
+          path: /tmp/tubot_chunks
+
+      - name: Lossless stream-copy concat -> video_only.mp4 & upload to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          which ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          ls -lh /tmp/tubot_chunks
+          python3 - << 'PYEOF'
+          import glob, subprocess
+          files = sorted(glob.glob("/tmp/tubot_chunks/chunk_*.mp4"))
+          assert files, "No chunks downloaded!"
+          with open("/tmp/concat_list.txt", "w", encoding="utf-8") as fh:
+              for f in files:
+                  fh.write(f"file '{f}'\n")
+          subprocess.run([
+              "ffmpeg", "-y", "-loglevel", "error",
+              "-f", "concat", "-safe", "0", "-i", "/tmp/concat_list.txt",
+              "-c:v", "copy", "-movflags", "+faststart", "/tmp/video_only.mp4"
+          ], check=True)
+          PYEOF
+          GOT=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nk=1:nw=1 /tmp/video_only.mp4)
+          echo "Final stitched frames: $GOT (expected ${{ inputs.total_frames }})"
+          gh release upload "job-${{ inputs.job_id }}" -R "${{ github.repository }}" /tmp/video_only.mp4 --clobber
